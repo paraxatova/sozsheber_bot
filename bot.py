@@ -1,168 +1,127 @@
-"""Run the SozSheber spell checker in Telegram or test it locally."""
+"""Use the trained SozSheber dictionary and TF-IDF model to check Latin text."""
 
-import argparse
-import getpass
-import json
-import os
+from collections import defaultdict
+from dataclasses import dataclass
+from heapq import nsmallest
 from pathlib import Path
 import re
-import sys
-import time
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import unicodedata
 
-from spellcheck import SpellChecker
+import joblib
 
-MODEL_PATH = Path(__file__).with_name("sozsheber_model.pkl")
-HELP = (
-    "Sálem! Men SozSheber imla botıman.\n"
-    "Qaraqalpaq tilinde latın jazıwında tekst jiberiń. "
-    "Men gúmanlı sózlerdi tawıp, dúzetiw variantların usınaman.\n\n"
-    "Mısal ushın: Men jaqsi kitap oqiwdi jaqsı kóremen."
+# Skip URLs, emails, Telegram mentions, and hashtags when scanning for words.
+LETTER = r"[^\W\d_]"
+TEXT_PARTS = re.compile(
+    rf"https?://\S+|www\.\S+|[\w.+-]+@[\w.-]+\.\w+|[@#][\w]+"
+    rf"|(?P<word>{LETTER}+(?:[-’ʻʼ‘']{LETTER}+)*)",
+    re.IGNORECASE,
 )
+ASCII_FORM = str.maketrans("áǵńóúı", "agnoui")
+LOWERCASE = str.maketrans({"I": "ı", "İ": "i"})
+UPPERCASE = str.maketrans({"ı": "I", "i": "İ"})
 
 
-class TelegramError(Exception):
-    def __init__(self, code: int, description: str, retry_after: int = 0):
-        super().__init__(description)
-        self.code = code
-        self.retry_after = retry_after
+def normalize(word: str) -> str:
+    return unicodedata.normalize("NFC", word).translate(LOWERCASE).lower()
 
 
-class Telegram:
-    def __init__(self, token: str):
-        self._base = f"https://api.telegram.org/bot{token}/"
+def match_case(word: str, original: str) -> str:
+    if original.isupper():
+        return word.translate(UPPERCASE).upper()
+    if original[0].isupper():
+        return word[0].translate(UPPERCASE).upper() + word[1:]
+    return word
 
-    def call(self, method: str, **payload):
-        request = Request(
-            self._base + method,
-            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            {"Content-Type": "application/json"},
+
+def edit_distance(left: str, right: str) -> int:
+    """Count insertions, deletions, replacements, and adjacent swaps."""
+    previous = list(range(len(right) + 1))
+    before_previous = previous
+    for i, first in enumerate(left, 1):
+        current = [i]
+        for j, second in enumerate(right, 1):
+            cost = min(current[-1] + 1, previous[j] + 1,
+                       previous[j - 1] + (first != second))
+            if i > 1 and j > 1 and first == right[j - 2] and left[i - 2] == second:
+                cost = min(cost, before_previous[j - 2] + 1)
+            current.append(cost)
+        before_previous, previous = previous, current
+    return previous[-1]
+
+
+@dataclass(frozen=True)
+class Finding:
+    word: str
+    suggestions: tuple[str, ...]
+
+
+class SpellChecker:
+    def __init__(self, model_path: Path):
+        model = joblib.load(model_path)
+        self.words = model["words"]
+        self.dictionary = model["words_set"]
+        self.vectorizer = model["vectorizer"]
+        matrix = model["tfidf_matrix"]
+        if matrix.shape != (len(self.words), len(self.vectorizer.vocabulary_)):
+            raise ValueError("Modeldegi sózler hám TF-IDF matricası sáykes kelmedi.")
+        # Both the dictionary and query rows are L2-normalized, so the
+        # sparse dot product gives cosine similarities.
+        self.word_vectors = matrix.transpose().tocsr()
+        self.accented_forms = defaultdict(list)
+        for word in self.words:
+            folded = word.translate(ASCII_FORM)
+            if folded != word:
+                self.accented_forms[folded].append(word)
+
+    def suggest(self, normalized: str) -> tuple[str, ...]:
+        if len(normalized) > 40:
+            return ()
+        vector = self.vectorizer.transform([normalized])
+        scores = (vector @ self.word_vectors).tocsr()
+        close_matches = nsmallest(
+            50,
+            zip(scores.indices, scores.data),
+            key=lambda pair: (-pair[1], pair[0]),
         )
-        try:
-            with urlopen(request, timeout=45) as response:
-                body = json.load(response)
-        except HTTPError as error:
-            with error:
-                try:
-                    body = json.load(error)
-                except (ValueError, OSError):
-                    raise TelegramError(error.code, "Telegram HTTP sorawı orınlanbadı.") from None
-        except (URLError, OSError, ValueError):
-            raise TelegramError(503, "Telegram menen baylanıs úzildi.") from None
-        if not body["ok"]:
-            raise TelegramError(
-                body.get("error_code", 500),
-                body.get("description", "Telegram API qátesi"),
-                body.get("parameters", {}).get("retry_after", 0),
-            )
-        return body["result"]
+        candidates = {
+            self.words[index]: score
+            for index, score in close_matches
+            if score >= 0.12
+        }
+        plain_word = normalized.translate(ASCII_FORM)
+        for word in self.accented_forms.get(plain_word, ()):
+            candidates.setdefault(word, 0.0)
 
+        ranked = []
+        max_distance = 1 if len(normalized) < 5 else 2 if len(normalized) < 10 else 3
+        for word, score in candidates.items():
+            if abs(len(word) - len(normalized)) > max_distance:
+                continue
+            folded = word.translate(ASCII_FORM)
+            distance = edit_distance(plain_word, folded)
+            if distance <= max_distance:
+                ranked.append((distance, distance / len(word), -score, word))
 
-def replies(checker: SpellChecker, text: str) -> list[str]:
-    findings, checked = checker.check(text)
-    if not checked:
-        return ["Qaraqalpaq tilinde latın jazıwında tekst jiberiń."]
-    if not findings:
-        return ["Model gúmanlı imla qátesin tappadı. ✅"]
+        return tuple(word for _, _, _, word in sorted(ranked)[:3])
 
-    lines = [f"Tekseriw kerek bolǵan sózler ({len(findings)})"]
-    for finding in findings:
-        word = finding.word
-        if len(word) > 90:
-            word = word[:87] + "…"
-        suggestions = ", ".join(finding.suggestions) or "Usınıs tabılmadı"
-        lines.append(f"• {word} → {suggestions}")
-    chunks = []
-    current = ""
-    for line in lines:
-        combined = f"{current}\n{line}" if current else line
-        if len(combined.encode("utf-16-le")) > 7000:
-            chunks.append(current)
-            current = line
-        else:
-            current = combined
-    return chunks + [current]
-
-
-def handle_update(telegram: Telegram, checker: SpellChecker, update: dict):
-    message = update.get("message", {})
-    chat = message.get("chat", {})
-    if chat.get("type") != "private":
-        return
-    text = message.get("text", "")
-    command = text.split(maxsplit=1)[0].split("@")[0] if text.strip() else ""
-    messages = [HELP] if not text or command.startswith("/") else replies(checker, text)
-    for answer in messages:
-        try:
-            telegram.call("sendMessage", chat_id=chat["id"], text=answer)
-        except TelegramError as error:
-            if error.code not in (400, 403):
-                raise
-            print(f"Juwap jiberilmedi (Telegram {error.code}).", file=sys.stderr)
-            break
-
-
-def poll(telegram: Telegram, checker: SpellChecker):
-    identity = telegram.call("getMe")
-    print(f"@{identity['username']} iske tústi. Toqtatıw ushın Ctrl+C.", flush=True)
-    offset = 0
-    while True:
-        try:
-            updates = telegram.call(
-                "getUpdates", offset=offset, timeout=30, allowed_updates=["message"]
-            )
-            for update in updates:
-                handle_update(telegram, checker, update)
-                offset = update["update_id"] + 1
-        except TelegramError as error:
-            if error.code != 429 and error.code < 500:
-                raise
-            delay = error.retry_after or 3
-            print(f"Telegram {error.code}. {delay} sekundtan keyin qayta urınıs.", file=sys.stderr)
-            time.sleep(delay)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="SozSheber Telegram botı")
-    parser.add_argument("--model", type=Path, default=MODEL_PATH, help="Model faylınıń jolı")
-    parser.add_argument("--check", metavar="TEKST", help="Telegramsız tekstti tekseriw")
-    args = parser.parse_args()
-
-    try:
-        checker = SpellChecker(args.model)
-    except (OSError, ValueError, KeyError, ImportError) as error:
-        print(f"Model júklenbedi: {error}", file=sys.stderr)
-        return 1
-
-    if args.check is not None:
-        print("\n\n".join(replies(checker, args.check)))
-        return 0
-
-    try:
-        token = os.environ.get("TELEGRAM_BOT_TOKEN") or getpass.getpass("BotFather tokeni: ")
-        token = token.strip()
-        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
-            print("BotFather tokeniniń formatı nadurıs.", file=sys.stderr)
-            return 1
-        poll(Telegram(token), checker)
-    except TelegramError as error:
-        if error.code == 409:
-            print("Bul bot basqa jerde islep tur yamasa webhook qosılǵan (Telegram 409).", file=sys.stderr)
-        else:
-            print(f"Telegram API qátesi ({error.code}): {error}", file=sys.stderr)
-        return 1
-    except EOFError:
-        print("TELEGRAM_BOT_TOKEN mánisin kiritiń.", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print("\nBot toqtadı.")
-    return 0
-
-
-if __name__ == "__main__":
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    sys.exit(main())
+    def check(self, text: str) -> tuple[list[Finding], int]:
+        findings = []
+        seen = set()
+        checked = 0
+        for match in TEXT_PARTS.finditer(unicodedata.normalize("NFC", text)):
+            original = match["word"]
+            if not original:
+                continue
+            letters = [char for char in original if char.isalpha()]
+            if not letters or any("LATIN" not in unicodedata.name(char, "") for char in letters):
+                continue
+            checked += 1
+            if original in seen:
+                continue
+            seen.add(original)
+            normalized = normalize(original)
+            if normalized in self.dictionary or original.lower() in self.dictionary:
+                continue
+            suggestions = tuple(match_case(word, original) for word in self.suggest(normalized))
+            findings.append(Finding(original, suggestions))
+        return findings, checked
