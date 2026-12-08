@@ -1,6 +1,6 @@
 # SozSheber Telegram boti
 
-Bot shaxsiy Telegram chatidagi qoraqalpoqcha lotin yozuvidagi matnni tekshiradi. Model lug‘atida topilmagan so‘zlarni ajratib, har biriga uchta tavsiyagacha beradi. Bir xil yozilgan so‘z takrorlansa, javobda bir marta ko‘rsatiladi.
+Bot shaxsiy Telegram chatidagi qoraqalpoqcha lotin yozuvidagi matnni tekshiradi. Neyron tarmoq va lug‘atda topilmagan so‘zlarni ajratib, har biriga uchta tavsiyagacha beradi. Bir xil yozilgan so‘z takrorlansa, javobda bir marta ko‘rsatiladi.
 
 ## Windows’da Start_Bot_Windows.cmd orqali ishga tushirish
 
@@ -17,8 +17,7 @@ Bot shaxsiy Telegram chatidagi qoraqalpoqcha lotin yozuvidagi matnni tekshiradi.
    py -m venv .venv
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    .\.venv\Scripts\python.exe bot.py --check "Men jaqsi kitap oqiwdi jaqsı kóremen."
-   ```
-
+   
 3. Telegram’da [@BotFather](https://t.me/BotFather) botini oching. `/newbot` yuboring, bot nomi va oxiri `bot` bilan tugaydigan username tanlang. BotFather bergan tokenni nusxalang va maxfiy saqlang.
 4. Quyidagi buyruqni kiriting. Terminal `BotFather tokeni` deb so‘raganda tokenni joylang va Enter bosing. Token kiritilayotganda ekranda ko‘rinmaydi.
 
