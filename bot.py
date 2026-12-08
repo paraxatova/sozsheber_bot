@@ -1,13 +1,15 @@
-"""Use the trained SozSheber dictionary and TF-IDF model to check Latin text."""
+"""Use the trained SozSheber Bi-LSTM neural network (.keras) to check Latin text."""
 
 from collections import defaultdict
 from dataclasses import dataclass
-from heapq import nsmallest
 from pathlib import Path
+import pickle
 import re
 import unicodedata
 
-import joblib
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.preprocessing.sequence import pad_sequences
 
 # Skip URLs, emails, Telegram mentions, and hashtags when scanning for words.
 LETTER = r"[^\W\d_]"
@@ -33,22 +35,6 @@ def match_case(word: str, original: str) -> str:
     return word
 
 
-def edit_distance(left: str, right: str) -> int:
-    """Count insertions, deletions, replacements, and adjacent swaps."""
-    previous = list(range(len(right) + 1))
-    before_previous = previous
-    for i, first in enumerate(left, 1):
-        current = [i]
-        for j, second in enumerate(right, 1):
-            cost = min(current[-1] + 1, previous[j] + 1,
-                       previous[j - 1] + (first != second))
-            if i > 1 and j > 1 and first == right[j - 2] and left[i - 2] == second:
-                cost = min(cost, before_previous[j - 2] + 1)
-            current.append(cost)
-        before_previous, previous = previous, current
-    return previous[-1]
-
-
 @dataclass(frozen=True)
 class Finding:
     word: str
@@ -56,53 +42,61 @@ class Finding:
 
 
 class SpellChecker:
-    def __init__(self, model_path: Path):
-        model = joblib.load(model_path)
-        self.words = model["words"]
-        self.dictionary = model["words_set"]
-        self.vectorizer = model["vectorizer"]
-        matrix = model["tfidf_matrix"]
-        if matrix.shape != (len(self.words), len(self.vectorizer.vocabulary_)):
-            raise ValueError("Modeldegi sózler hám TF-IDF matricası sáykes kelmedi.")
-        # Both the dictionary and query rows are L2-normalized, so the
-        # sparse dot product gives cosine similarities.
-        self.word_vectors = matrix.transpose().tocsr()
+    def __init__(self, model_path: Path = Path("sozsheber_model.keras")):
+        base_dir = Path(model_path).parent if model_path else Path(".")
+        keras_path = Path(model_path) if str(model_path).endswith(".keras") else base_dir / "sozsheber_model.keras"
+        vocab_path = base_dir / "vocab_data.pkl"
+
+        if not keras_path.exists():
+            raise FileNotFoundError(f"Model faylı tabılmadı: {keras_path}")
+        if not vocab_path.exists():
+            raise FileNotFoundError(f"Sózlik faylı tabılmadı: {vocab_path}")
+
+        # 1. Google Colabta oqıtılǵan Bi-LSTM neyron tarmaǵın júklew
+        self.model = tf.keras.models.load_model(str(keras_path))
+
+        # 2. Sózlik hám tokenizator maǵlıwmatların júklew
+        with open(vocab_path, "rb") as f:
+            vocab = pickle.load(f)
+
+        self.char2idx = vocab["char2idx"]
+        self.word2idx = vocab["word2idx"]
+        self.idx2word = vocab["idx2word"]
+        self.max_len = vocab.get("max_len", 64)
+        self.dictionary = set(self.word2idx.keys())
+
+        # Qaraqalpaqsha belgili háriplerdi tez tabıw ushın indeks
         self.accented_forms = defaultdict(list)
-        for word in self.words:
+        for word in self.dictionary:
             folded = word.translate(ASCII_FORM)
             if folded != word:
                 self.accented_forms[folded].append(word)
 
     def suggest(self, normalized: str) -> tuple[str, ...]:
-        if len(normalized) > 40:
+        if len(normalized) > self.max_len:
             return ()
-        vector = self.vectorizer.transform([normalized])
-        scores = (vector @ self.word_vectors).tocsr()
-        close_matches = nsmallest(
-            50,
-            zip(scores.indices, scores.data),
-            key=lambda pair: (-pair[1], pair[0]),
-        )
-        candidates = {
-            self.words[index]: score
-            for index, score in close_matches
-            if score >= 0.12
-        }
+
+        # Sózdi sanlı vektorǵa aylandırıw hám MAX_LEN=64 ke teńlestiriw
+        seq = [[self.char2idx.get(c, 0) for c in normalized]]
+        padded = pad_sequences(seq, maxlen=self.max_len, padding="post")
+
+        # Neyron tarmaq arqalı itimallıqlardı esaplaw (Softmax)
+        preds = self.model.predict(padded, verbose=0)[0]
+
+        # Eń joqarı itimallıqqa iye top-5 varianttı alıw
+        top_indices = np.argsort(preds)[::-1][:5]
+        candidates = []
+        for idx in top_indices:
+            if idx in self.idx2word and preds[idx] >= 0.03:
+                candidates.append(self.idx2word[idx])
+
+        # Eger tek á/ǵ/ń/ó/ú/ı háripleri túsip qalǵan bolsa, sol variantlardı birinshi qatarǵa qosıw
         plain_word = normalized.translate(ASCII_FORM)
-        for word in self.accented_forms.get(plain_word, ()):
-            candidates.setdefault(word, 0.0)
+        for accented in self.accented_forms.get(plain_word, ()):
+            if accented not in candidates:
+                candidates.insert(0, accented)
 
-        ranked = []
-        max_distance = 1 if len(normalized) < 5 else 2 if len(normalized) < 10 else 3
-        for word, score in candidates.items():
-            if abs(len(word) - len(normalized)) > max_distance:
-                continue
-            folded = word.translate(ASCII_FORM)
-            distance = edit_distance(plain_word, folded)
-            if distance <= max_distance:
-                ranked.append((distance, distance / len(word), -score, word))
-
-        return tuple(word for _, _, _, word in sorted(ranked)[:3])
+        return tuple(candidates[:3])
 
     def check(self, text: str) -> tuple[list[Finding], int]:
         findings = []
